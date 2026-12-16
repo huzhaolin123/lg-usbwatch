@@ -1,0 +1,59 @@
+name: Build LinkGauge macOS USB watcher
+
+# 在 GitHub 的云端 macOS 机器上编译 lg-usbwatch，不需要本地有 Mac。
+# 用法：把本目录（macusbwatch/）整个上传到 GitHub 仓库，推送后 Actions 自动跑，
+#      在 Artifacts 里下载 lg-usbwatch-binaries.zip，把里面的 arm64/ 和 x64/
+#      两个 lg-usbwatch 放回项目 lg139mac_new/LinkGauge.app/Contents/Resources/bin/ 对应目录即可。
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 显示编译器信息
+        run: |
+          clang --version
+          xcodebuild -version 2>/dev/null || true
+
+      - name: 编译 arm64 + x64
+        run: |
+          set -eu
+          # 源码可能在仓库根，也可能在 macusbwatch/ 子目录，自动找
+          SRC=$(find "$GITHUB_WORKSPACE" -name 'lg-usbwatch.m' -print -quit)
+          if [ -z "$SRC" ]; then echo "ERROR: 找不到 lg-usbwatch.m" >&2; exit 1; fi
+          echo "源码: $SRC"
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT/arm64" "$OUT/x64"
+          clang -O2 -fobjc-arc -arch arm64 -framework Foundation -framework IOKit \
+                -o "$OUT/arm64/lg-usbwatch" "$SRC"
+          clang -O2 -fobjc-arc -arch x86_64 -framework Foundation -framework IOKit \
+                -o "$OUT/x64/lg-usbwatch" "$SRC"
+          chmod 755 "$OUT/arm64/lg-usbwatch" "$OUT/x64/lg-usbwatch"
+
+      - name: 自检（跑一下看是否输出 usbwatch=ok）
+        run: |
+          set -eu
+          OUT="$GITHUB_WORKSPACE/out/x64/lg-usbwatch"
+          # macos-latest 是 arm64 机器，x64 版靠 Rosetta；自检用 arm64 版
+          BIN="$GITHUB_WORKSPACE/out/arm64/lg-usbwatch"
+          ( sleep 1; echo PING ) | "$BIN" > "$GITHUB_WORKSPACE/selftest.log" 2>&1 &
+          PID=$!
+          sleep 2
+          kill "$PID" 2>/dev/null || true
+          echo '--- selftest ---'
+          cat "$GITHUB_WORKSPACE/selftest.log"
+          grep -q '##LGDIAG usbwatch=ok' "$GITHUB_WORKSPACE/selftest.log"
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: lg-usbwatch-binaries
+          path: out/
+          if-no-files-found: error
