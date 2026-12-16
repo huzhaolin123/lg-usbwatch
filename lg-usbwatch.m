@@ -25,6 +25,7 @@
 // 刻意不 include IOUSBLib.h / IOUSBHostDevice.h：IOServiceMatching() 接受类名字符串，
 // 用字面量 "IOUSBDevice" / "IOUSBHostDevice" 即可，避免不同 SDK 版本头文件缺失/废弃告警导致编译失败。
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -185,6 +186,8 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         gSeen = [NSMutableDictionary dictionary];
 
+        // kIOMasterPortDefault 在 macOS 12+ 标为 deprecated，但所有版本都可用。
+        // 编译脚本加了 -Wno-deprecated-declarations 抑制该警告（不影响功能）。
         mach_port_t master = kIOMasterPortDefault;
         IONotificationPortRef port = IONotificationPortCreate(master);
         if (!port) { LGDiag(@"usbwatch=err IONotificationPortCreate failed"); return 1; }
