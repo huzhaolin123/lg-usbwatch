@@ -237,7 +237,7 @@ static NSString *LGPropHex(io_object_t dev, CFStringRef key) {
 // 输出一个设备节点，depth 决定缩进（system_profiler 每级 2 空格）。
 // 名称行以冒号结尾且无值；属性行 "Key: value" —— 正是 usbmac.js NAME_RE / 属性正则期待的格式。
 static void LGAppendNode(NSMutableString *out, io_object_t dev, NSUInteger depth,
-                         NSString *forceName, NSString *forceBus) {
+                         NSString *forceName, NSString *forceBus, NSString *bsdName) {
     NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
     NSString *name = forceName;
     if (![name length]) name = LGPropString(dev, CFSTR("USB Product Name"));
@@ -262,10 +262,66 @@ static void LGAppendNode(NSMutableString *out, io_object_t dev, NSUInteger depth
     if ([pid length]) [out appendFormat:@"%@Product ID: %@\n", sub, pid];
     if ([loc length]) [out appendFormat:@"%@Location ID: %@\n", sub, loc];
     if ([spd length]) [out appendFormat:@"%@Speed: %@\n", sub, spd];
+    // BSD Name：macOS 网卡接口名（en5 / en7 …）。唯一标识「这块 USB 设备对应哪个网卡」，
+    // 主进程用它精确匹配被测网卡，避免同型号两块网卡时张冠李戴。只有网卡才有这个属性。
+    if ([bsdName length]) [out appendFormat:@"%@BSD Name: %@\n", sub, bsdName];
     // Hub 判定：usbmac.js 靠名字/type 含 \bhub\b。IOKit 里 Hub 的产品名通常就带 "Hub"。
     if ([typ length] && [[typ lowercaseString] rangeOfString:@"hub"].location != NSNotFound) {
         [out appendFormat:@"%@Type: Hub\n", sub];
     }
+}
+
+// 前置声明：LGCollectBsdNames 在下定义，但要用到后面才定义的 LGAncestors。
+static NSArray *LGAncestors(io_object_t dev);
+
+// 取某个 io_service 的 registry entry ID（十进制字符串），用作设备身份键。
+static NSString *LGEntryKey(io_service_t dev) {
+    uint64_t eid = 0;
+    if (IORegistryEntryGetRegistryEntryID(dev, &eid) != KERN_SUCCESS) return nil;
+    return [NSString stringWithFormat:@"%llu", (unsigned long long)eid];
+}
+
+// 判断一个节点是不是 USB 设备节点（IOUSBDevice / IOUSBHostDevice）。
+static BOOL LGIsUsbDeviceNode(io_service_t obj) {
+    io_name_t cls = {0};
+    if (IORegistryEntryGetName(obj, cls) != KERN_SUCCESS) return NO;
+    NSString *n = @(cls);
+    return [n rangeOfString:@"USBHostDevice" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [n rangeOfString:@"USBDevice" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+// 枚举所有网卡接口，取 BSD Name（enX）并回溯到对应的 USB 设备，建立
+// 「USB 设备 entryID → BSD Name」映射。用于精确匹配被测网卡。
+// 网卡接口（IOEthernetInterface）的父链会经过它所依附的 USB 设备，
+// 因此可以从接口反查到具体是哪块 USB 设备。
+static NSDictionary *LGCollectBsdNames(void) {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    mach_port_t master = kIOMasterPortDefault;
+    CFMutableDictionaryRef match = IOServiceMatching("IOEthernetInterface");
+    if (!match) match = IOServiceMatching("IOEthernetController");
+    if (!match) return map;
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(master, match, &iter) != KERN_SUCCESS) return map;
+
+    io_object_t obj;
+    while ((obj = IOIteratorNext(iter))) {
+        @autoreleasepool {
+            NSString *bsd = LGPropString(obj, CFSTR("BSD Name"));
+            if ([bsd length]) {
+                NSArray *anc = LGAncestors(obj);
+                for (NSNumber *boxed in anc) {
+                    io_service_t a = (io_service_t)[boxed unsignedLongLongValue];
+                    if (!LGIsUsbDeviceNode(a)) continue;
+                    NSString *k = LGEntryKey(a);
+                    if (k && ![map objectForKey:k]) [map setObject:bsd forKey:k];
+                    break;
+                }
+            }
+        }
+        IOObjectRelease(obj);
+    }
+    IOObjectRelease(iter);
+    return map;
 }
 
 // 沿 kIOServicePlane 收集从根到本人的祖先链（不含本人）。
@@ -320,6 +376,9 @@ static NSString *LGBuildUsbTreeText(void) {
     kern_return_t kr = IOServiceGetMatchingServices(master, match, &iter);
     if (kr != KERN_SUCCESS || iter == IO_OBJECT_NULL) return out;
 
+    // 先建「USB 设备 → BSD Name」映射（enX），供设备节点输出 BSD Name
+    NSDictionary *bsdMap = LGCollectBsdNames();
+
     NSMutableArray *seenKeys = [NSMutableArray array];
     io_object_t obj;
     while ((obj = IOIteratorNext(iter))) {
@@ -336,20 +395,22 @@ static NSString *LGBuildUsbTreeText(void) {
                 if (isBus) {
                     [seenKeys addObject:key];
                     busText = bt;
-                    LGAppendNode(out, a, 1, label, bt);
+                    LGAppendNode(out, a, 1, label, bt, nil);
                 } else {
                     NSString *pn = LGPropString(a, CFSTR("USB Product Name"));
                     // Hub 要输出：它的产品名 + Speed（usbmac.js 靠这个判上游 2.0 Hub 降级）
                     if ([pn length]) {
                         [seenKeys addObject:key];
-                        LGAppendNode(out, a, 2, pn, nil);
+                        LGAppendNode(out, a, 2, pn, nil, nil);
                     }
                 }
             }
             // 再输出设备本人（深度 3，挂在最后一级 Hub / 总线之下）
             NSString *dk = [NSString stringWithFormat:@"d:%llu", (unsigned long long)obj];
             if (![seenKeys containsObject:dk]) {
-                LGAppendNode(out, obj, 3, nil, nil);
+                NSString *k = LGEntryKey(obj);
+                NSString *bsd = (k && bsdMap) ? [bsdMap objectForKey:k] : nil;
+                LGAppendNode(out, obj, 3, nil, nil, bsd);
                 [seenKeys addObject:dk];
             }
         }
