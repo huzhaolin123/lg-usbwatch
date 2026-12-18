@@ -58,6 +58,13 @@ jobs:
           echo '--- selftest TREE ---'
           head -c 300 "$GITHUB_WORKSPACE/selftest-tree.log"; echo
           grep -q '##LGTREE ' "$GITHUB_WORKSPACE/selftest-tree.log"
+          # 2.0.1：解出 TREE 文本，确认新增的 BSD Name 映射真的输出了（enX 行）
+          # CI 机器自带网卡，IOEthernetInterface 必然枚举得到，因此这里必须有 BSD Name 行
+          grep '##LGTREE ' "$GITHUB_WORKSPACE/selftest-tree.log" | head -1 | sed 's/^##LGTREE //' \
+            | base64 -d > "$GITHUB_WORKSPACE/tree.txt" || true
+          echo '--- tree (bsd) ---'
+          grep -c 'BSD Name:' "$GITHUB_WORKSPACE/tree.txt" || true
+          grep -q 'BSD Name: en' "$GITHUB_WORKSPACE/tree.txt"
 
       - name: 上传二进制
         uses: actions/upload-artifact@v4
