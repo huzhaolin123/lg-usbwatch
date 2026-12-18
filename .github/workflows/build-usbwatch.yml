@@ -31,9 +31,9 @@ jobs:
           echo "源码: $SRC"
           OUT="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUT/arm64" "$OUT/x64"
-          clang -O2 -fobjc-arc -arch arm64 -framework Foundation -framework IOKit \
+          clang -O2 -fobjc-arc -Wno-deprecated-declarations -arch arm64 -framework Foundation -framework IOKit \
                 -o "$OUT/arm64/lg-usbwatch" "$SRC"
-          clang -O2 -fobjc-arc -arch x86_64 -framework Foundation -framework IOKit \
+          clang -O2 -fobjc-arc -Wno-deprecated-declarations -arch x86_64 -framework Foundation -framework IOKit \
                 -o "$OUT/x64/lg-usbwatch" "$SRC"
           chmod 755 "$OUT/arm64/lg-usbwatch" "$OUT/x64/lg-usbwatch"
 
@@ -50,6 +50,14 @@ jobs:
           echo '--- selftest ---'
           cat "$GITHUB_WORKSPACE/selftest.log"
           grep -q '##LGDIAG usbwatch=ok' "$GITHUB_WORKSPACE/selftest.log"
+          # 2.0.0：验证补完的 TREE 协议（IOKit 实时读 USB 树）能正常返回 base64
+          ( sleep 1; echo TREE ) | "$BIN" > "$GITHUB_WORKSPACE/selftest-tree.log" 2>&1 &
+          PID2=$!
+          sleep 2
+          kill "$PID2" 2>/dev/null || true
+          echo '--- selftest TREE ---'
+          head -c 300 "$GITHUB_WORKSPACE/selftest-tree.log"; echo
+          grep -q '##LGTREE ' "$GITHUB_WORKSPACE/selftest-tree.log"
 
       - name: 上传二进制
         uses: actions/upload-artifact@v4
