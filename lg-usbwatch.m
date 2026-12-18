@@ -9,6 +9,11 @@
  *                                       {"dw":32768,"name":"USB\\VID_xxxx&PID_yyyy\\...","ms":<ms>}
  *                                       dw: 0x8000=DBT_DEVICEARRIVAL 0x8004=DBT_DEVICEREMOVECOMPLETE
  *
+ * 另有 TREE 命令（stdin 写 "TREE\n"）：用 IOKit **实时**遍历 USB 树，输出与
+ * system_profiler SPUSBDataType 同格式的缩进文本（base64），供主进程判档位。
+ * 这是「加快读硬件的速度」，不是「改成读速度」——每次都是真读，不缓存，
+ * 因此 3.0 网卡经 2.0 转接头的父链变化照样能识别（user 的核心诉求）。
+ *
  * stdin 关闭（父进程退出）即自行退出，不留孤儿进程。
  *
  * 编译（见 build.sh）：
@@ -36,10 +41,14 @@ static const uint32_t LG_REMOVE  = 0x8004;    // DBT_DEVICEREMOVECOMPLETE
 static CFRunLoopRef gRunLoop = NULL;
 static NSMutableDictionary<NSString *, NSNumber *> *gSeen = nil;   // key -> 上次上报的毫秒时间戳
 static const NSTimeInterval kDedupeWindowMs = 400;                 // 同一设备 400ms 内的重复事件折叠
+static NSLock *gOutLock = nil;                                     // stdout 写锁（事件线程 / TREE 线程）
 
 static void LGDiag(NSString *s) {
+    // 启动时 gOutLock 还没建（main 里紧接着就建），此时只有主线程写，安全。
+    if (gOutLock) [gOutLock lock];
     fprintf(stdout, "##LGDIAG %s\n", [s UTF8String]);
     fflush(stdout);
+    if (gOutLock) [gOutLock unlock];
 }
 
 // 把事件 JSON 用 base64 包成 ##LGEVT 一行写 stdout。
@@ -53,8 +62,10 @@ static void LGEmit(uint32_t dw, NSString *name) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
     if (!json) return;
     NSString *b64 = [json base64EncodedStringWithOptions:0];
+    if (gOutLock) [gOutLock lock];
     fprintf(stdout, "##LGEVT %s\n", [b64 UTF8String]);
     fflush(stdout);
+    if (gOutLock) [gOutLock unlock];
 }
 
 // 从 io_service_t 里取设备身份名。优先 VID/PID + 产品名，取不到退回 class/路径。
@@ -162,20 +173,219 @@ static BOOL LGRegisterClass(const char *cls, IONotificationPortRef port) {
     return YES;
 }
 
+// ============ TREE 命令：IOKit 实时读 USB 树，输出 system_profiler 同格式文本 ============
+// 速率属性两个都读（Apple 官方:
+//   "USB Speed" = kUSBDevicePropertySpeed，值为 bps 数值 480000000/5000000000/...
+//   "USBSpeed"  = 老栈枚举 2=480M 3=5G 4=10G 5=20G）
+// 取到哪个用哪个，覆盖新旧 USB 栈。转成 "Up to 480 Mb/sec" / "Up to 5 Gb/sec" 文本，
+// 与 system_profiler 输出同形，usbmac.js 的 macSpeedTextToMbps 直接能解析。
+static NSString *LGSpeedText(io_object_t dev) {
+    long long bps = 0;
+    CFNumberRef nb = (CFNumberRef)IORegistryEntryCreateCFProperty(
+        dev, CFSTR("USB Speed"), kCFAllocatorDefault, 0);
+    if (nb && CFGetTypeID(nb) == CFNumberGetTypeID()) {
+        CFNumberGetValue(nb, kCFNumberLongLongType, &bps);
+        CFRelease(nb);
+    }
+    if (bps > 0) {
+        if (bps >= 80000000000LL) return @"Up to 80 Gb/sec";
+        if (bps >= 40000000000LL) return @"Up to 40 Gb/sec";
+        if (bps >= 20000000000LL) return @"Up to 20 Gb/sec";
+        if (bps >= 10000000000LL) return @"Up to 10 Gb/sec";
+        if (bps >= 5000000000LL)  return @"Up to 5 Gb/sec";
+        if (bps >= 480000000LL)   return @"Up to 480 Mb/sec";
+        if (bps >= 120000000LL)   return @"Up to 12 Mb/sec";
+        return @"Up to 1.5 Mb/sec";
+    }
+    long long code = 0;
+    CFNumberRef nc = (CFNumberRef)IORegistryEntryCreateCFProperty(
+        dev, CFSTR("USBSpeed"), kCFAllocatorDefault, 0);
+    if (nc && CFGetTypeID(nc) == CFNumberGetTypeID()) {
+        CFNumberGetValue(nc, kCFNumberLongLongType, &code);
+        CFRelease(nc);
+    }
+    if (code >= 5) return @"Up to 20 Gb/sec";
+    if (code == 4) return @"Up to 10 Gb/sec";
+    if (code == 3) return @"Up to 5 Gb/sec";
+    if (code == 2) return @"Up to 480 Mb/sec";
+    return @"";
+}
+
+static NSString *LGPropString(io_object_t dev, CFStringRef key) {
+    CFStringRef s = (CFStringRef)IORegistryEntryCreateCFProperty(dev, key, kCFAllocatorDefault, 0);
+    if (s && CFGetTypeID(s) == CFStringGetTypeID()) {
+        NSString *r = [NSString stringWithString:(__bridge NSString *)s];
+        CFRelease(s);
+        return r;
+    }
+    if (s) CFRelease(s);
+    return @"";
+}
+
+static NSString *LGPropHex(io_object_t dev, CFStringRef key) {
+    long long v = 0;
+    CFNumberRef n = (CFNumberRef)IORegistryEntryCreateCFProperty(dev, key, kCFAllocatorDefault, 0);
+    if (n && CFGetTypeID(n) == CFNumberGetTypeID()) {
+        CFNumberGetValue(n, kCFNumberLongLongType, &v);
+        CFRelease(n);
+        return [NSString stringWithFormat:@"0x%llx", (unsigned long long)v];
+    }
+    if (n) CFRelease(n);
+    return @"";
+}
+
+// 输出一个设备节点，depth 决定缩进（system_profiler 每级 2 空格）。
+// 名称行以冒号结尾且无值；属性行 "Key: value" —— 正是 usbmac.js NAME_RE / 属性正则期待的格式。
+static void LGAppendNode(NSMutableString *out, io_object_t dev, NSUInteger depth,
+                         NSString *forceName, NSString *forceBus) {
+    NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+    NSString *name = forceName;
+    if (![name length]) name = LGPropString(dev, CFSTR("USB Product Name"));
+    if (![name length]) {
+        io_name_t nm = {0};
+        if (IORegistryEntryGetName(dev, nm) == KERN_SUCCESS) name = @(nm);
+    }
+    if (![name length]) name = @"USB Device";
+
+    [out appendFormat:@"%@%@:\n", pad, name];
+    NSString *sub = [pad stringByAppendingString:@"  "];
+
+    // Bus 行：只有根总线节点需要，usbmac.js 用 busGeneration(name) 从总线节点名判 2.0/3.0。
+    if ([forceBus length]) [out appendFormat:@"%@Bus: %@\n", sub, forceBus];
+
+    NSString *vid = LGPropHex(dev, CFSTR("idVendor"));
+    NSString *pid = LGPropHex(dev, CFSTR("idProduct"));
+    NSString *loc = LGPropHex(dev, CFSTR("locationID"));
+    NSString *spd = LGSpeedText(dev);
+    NSString *typ = LGPropString(dev, CFSTR("USB Product Name"));
+    if ([vid length]) [out appendFormat:@"%@Vendor ID: %@\n", sub, vid];
+    if ([pid length]) [out appendFormat:@"%@Product ID: %@\n", sub, pid];
+    if ([loc length]) [out appendFormat:@"%@Location ID: %@\n", sub, loc];
+    if ([spd length]) [out appendFormat:@"%@Speed: %@\n", sub, spd];
+    // Hub 判定：usbmac.js 靠名字/type 含 \bhub\b。IOKit 里 Hub 的产品名通常就带 "Hub"。
+    if ([typ length] && [[typ lowercaseString] rangeOfString:@"hub"].location != NSNotFound) {
+        [out appendFormat:@"%@Type: Hub\n", sub];
+    }
+}
+
+// 沿 kIOServicePlane 收集从根到本人的祖先链（不含本人）。
+static NSArray *LGAncestors(io_object_t dev) {
+    NSMutableArray *a = [NSMutableArray array];
+    io_object_t cur = IO_OBJECT_NULL;
+    if (IORegistryEntryGetParentEntry(dev, kIOServicePlane, &cur) != KERN_SUCCESS) return a;
+    while (cur != IO_OBJECT_NULL && [a count] < 16) {
+        [a insertObject:@(cur) atIndex:0];
+        io_object_t next = IO_OBJECT_NULL;
+        if (IORegistryEntryGetParentEntry(cur, kIOServicePlane, &next) != KERN_SUCCESS) {
+            IOObjectRelease(cur);
+            break;
+        }
+        IOObjectRelease(cur);
+        cur = next;
+    }
+    return a;
+}
+
+// 判断某个祖先是不是 USB Hub / 控制器节点（按 class 名）；返回它该显示的名字。
+static NSString *LGAncestorLabel(io_object_t obj, BOOL *isBus, NSString **busText) {
+    io_name_t cls = {0};
+    if (IORegistryEntryGetName(obj, cls) != KERN_SUCCESS) return nil;
+    NSString *n = @(cls);
+    *isBus = NO; *busText = nil;
+    if ([n rangeOfString:@"OHCI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [n rangeOfString:@"EHCI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [n rangeOfString:@"UHCI" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        *isBus = YES; *busText = @"USB 2.0"; return @"USB 2.0 Bus";
+    }
+    if ([n rangeOfString:@"XHCI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [n rangeOfString:@"USB4" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [n rangeOfString:@"Thunderbolt" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        *isBus = YES; *busText = @"USB 3.0"; return @"USB 3.0 Bus";
+    }
+    return nil;  // 普通 Hub 节点，交给调用方按产品名处理
+}
+
+// 生成完整 USB 树文本（system_profiler SPUSBDataType 同格式）。
+// 每次调用都实时遍历 IOKit，绝不缓存 —— 这是「3.0 转 2.0 精准识别」的前提。
+static NSString *LGBuildUsbTreeText(void) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:@"USB:\n"];
+
+    mach_port_t master = kIOMasterPortDefault;
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    if (!match) match = IOServiceMatching("IOUSBDevice");
+    if (!match) return out;
+
+    io_iterator_t iter = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(master, match, &iter);
+    if (kr != KERN_SUCCESS || iter == IO_OBJECT_NULL) return out;
+
+    NSMutableArray *seenKeys = [NSMutableArray array];
+    io_object_t obj;
+    while ((obj = IOIteratorNext(iter))) {
+        @autoreleasepool {
+            NSArray *anc = LGAncestors(obj);
+            NSString *busText = nil;
+            // 先输出祖先链：根节点(总线) → 各级 Hub
+            for (NSNumber *boxed in anc) {
+                io_object_t a = (io_object_t)[boxed unsignedLongLongValue];
+                BOOL isBus = NO; NSString *bt = nil;
+                NSString *label = LGAncestorLabel(a, &isBus, &bt);
+                NSString *key = [NSString stringWithFormat:@"a:%llu", (unsigned long long)a];
+                if ([seenKeys containsObject:key]) continue;
+                if (isBus) {
+                    [seenKeys addObject:key];
+                    busText = bt;
+                    LGAppendNode(out, a, 1, label, bt);
+                } else {
+                    NSString *pn = LGPropString(a, CFSTR("USB Product Name"));
+                    // Hub 要输出：它的产品名 + Speed（usbmac.js 靠这个判上游 2.0 Hub 降级）
+                    if ([pn length]) {
+                        [seenKeys addObject:key];
+                        LGAppendNode(out, a, 2, pn, nil);
+                    }
+                }
+            }
+            // 再输出设备本人（深度 3，挂在最后一级 Hub / 总线之下）
+            NSString *dk = [NSString stringWithFormat:@"d:%llu", (unsigned long long)obj];
+            if (![seenKeys containsObject:dk]) {
+                LGAppendNode(out, obj, 3, nil, nil);
+                [seenKeys addObject:dk];
+            }
+        }
+        IOObjectRelease(obj);
+    }
+    IOObjectRelease(iter);
+    return out;
+}
+
+// stdout 写锁：事件线程与 TREE 命令线程可能同时写，避免行交错。
+// （gOutLock 在文件顶部已声明，这里只放写行函数。）
+static void LGWriteLine(NSString *prefix, NSString *payload) {
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", prefix, payload];
+    [gOutLock lock];
+    fputs([line UTF8String], stdout);
+    fflush(stdout);
+    [gOutLock unlock];
+}
+
 // stdin Reader：父进程（Electron）退出 → stdin 关闭 → 停 run loop → 进程退出。
+// 同时支持 PING（心跳）与 TREE（实时读 USB 树）两条命令。
 // 用 pthread 而不是 dispatch_source，少依赖一层，Xcode CLT 精简安装也能编。
 static void *LGStdinWatch(void *arg) {
     (void)arg;
-    int c;
-    while ((c = getchar()) != EOF) {
-        // 支持一个 PING 命令，方便验证脚本确认助手活着
-        if (c == 'P') {
-            char rest[3] = {0};
-            if (fgets(rest, sizeof(rest), stdin) && strncmp(rest, "ING", 3) == 0) {
-                fprintf(stdout, "##LGPONG\n");
-                fflush(stdout);
+    char cmd[16] = {0};
+    while (fgets(cmd, sizeof(cmd), stdin)) {
+        if (strncmp(cmd, "PING", 4) == 0) {
+            LGWriteLine(@"##LGPONG", @"");
+        } else if (strncmp(cmd, "TREE", 4) == 0) {
+            @autoreleasepool {
+                NSString *tree = LGBuildUsbTreeText();
+                NSData *d = [tree dataUsingEncoding:NSUTF8StringEncoding];
+                LGWriteLine(@"##LGTREE", [d base64EncodedStringWithOptions:0]);
             }
         }
+        memset(cmd, 0, sizeof(cmd));
     }
     if (gRunLoop) CFRunLoopStop(gRunLoop);
     return NULL;
@@ -185,6 +395,7 @@ int main(int argc, const char *argv[]) {
     (void)argc; (void)argv;
     @autoreleasepool {
         gSeen = [NSMutableDictionary dictionary];
+        gOutLock = [NSLock new];   // stdout 写锁必须在任何事件/TREE 输出之前初始化
 
         // kIOMasterPortDefault 在 macOS 12+ 标为 deprecated，但所有版本都可用。
         // 编译脚本加了 -Wno-deprecated-declarations 抑制该警告（不影响功能）。
